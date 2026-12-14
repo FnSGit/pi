@@ -349,12 +349,14 @@ class OnRoutine {
 			return undefined;
 		}
 		if (start.kind === "value") return undefined;
-		return start.last === undefined ? { kind: "no_value", source } : { kind: "failed" };
+		return start.kind === "none" || start.last === undefined ? { kind: "no_value", source } : { kind: "failed" };
 	}
 
 	/**
 	 * Follows `source`, failed with no value, until its first good value (`true`), or until it or the owner ends
-	 * (`false`): a subscriber of its own, since a watch has nothing to start at.
+	 * (`false`). A subscriber of its own rather than `watch`, which waits too (ERNDL-1797): a routine waits for a value,
+	 * while a watch also opens at a failure with a last good value, which a routine must not call with, and a source's
+	 * end ends a routine quietly where a watch rejects.
 	 */
 	#firstValue(source: Source): Promise<boolean> {
 		const signal = this.#owner.context.abortSignal;

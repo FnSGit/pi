@@ -711,8 +711,14 @@ class ModelsImpl implements MutableModels {
 			}
 		}
 
-		const resolution = await resolveProviderAuth(provider, this.credentials, this.authContext, { signal });
-		return resolution ? { source: resolution.source, type: "api_key" } : undefined;
+		// Resolve with the credential read above. Reading it again could find an expired OAuth
+		// credential written meanwhile and refresh it, which checking auth must never do (#11692).
+		try {
+			const resolution = await apiKey.resolve({ ctx: this.authContext, credential, signal });
+			return resolution ? { source: resolution.source, type: "api_key" } : undefined;
+		} catch (error) {
+			throw new ModelsError("auth", `API key auth failed for provider ${provider.id}`, { cause: error });
+		}
 	}
 
 	checkAuth(providerId: string, options?: AuthOperationOptions): Promise<AuthCheck | undefined> {
@@ -814,7 +820,11 @@ class ModelsImpl implements MutableModels {
 		if (!method?.login) {
 			throw new ModelsError("auth", `${provider.name} does not support ${type} login`);
 		}
-		const loginOperation: Promise<Credential> = method.login({ ...interaction, signal }, options);
+		// The optional member is bound, not only spread: it may live on a prototype (a class instance).
+		const loginOperation: Promise<Credential> = method.login(
+			{ ...interaction, signal, catchRedirect: interaction.catchRedirect?.bind(interaction) },
+			options,
+		);
 		const credential = await raceWithAbortSignal(loginOperation, signal);
 		let mutationStarted = false;
 		let markMutationStarted: (() => void) | undefined;
@@ -1300,8 +1310,12 @@ export function calculateCost(model: AnyModel, usage: Usage): Usage["cost"] {
 	// Anthropic charges 2x base input for 1h cache writes.
 	const longWrite = usage.cacheWrite1h ?? 0;
 	const shortWrite = usage.cacheWrite - longWrite;
+	// Image models price image tokens at `imageOutput` and the rest of output at `output`. Without the
+	// provider's split, all output counts as image tokens: the image price never undercharges.
+	const imageRate = model.cost.imageOutput;
+	const imageTokens = imageRate === undefined ? 0 : Math.min(usage.output, usage.imageOutput ?? usage.output);
 	usage.cost.input = (rates.input / 1000000) * usage.input;
-	usage.cost.output = (rates.output / 1000000) * usage.output;
+	usage.cost.output = (rates.output * (usage.output - imageTokens) + (imageRate ?? 0) * imageTokens) / 1000000;
 	usage.cost.cacheRead = (rates.cacheRead / 1000000) * usage.cacheRead;
 	usage.cost.cacheWrite = (rates.cacheWrite * shortWrite + rates.input * 2 * longWrite) / 1000000;
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;

@@ -1,3 +1,6 @@
+// The remote of session sync as its clients see it: slots created once, a session's listing, what creating a slot
+// answers, the interfaces of a remote store, and the history a copy applies, read from a listing.
+
 import type { Context } from "../context/index.ts";
 import type { SyncBody } from "./batch.ts";
 
@@ -43,6 +46,13 @@ export type RemoteListing = {
 	readonly snapshots: readonly Seq[];
 };
 
+/**
+ * Why a remote refused a slot for good, so that sending the same upload again cannot help: `content_mismatch`, this
+ * device created the slot before with other bytes; `next_id_regression`, the batch's id allocator is behind the
+ * remote's at its head; `protocol_too_old`, the session needs a newer `SYNC_PROTOCOL` than this client's.
+ */
+export type RefusalReason = "content_mismatch" | "next_id_regression" | "protocol_too_old";
+
 export type PutBatchResult =
 	| { readonly type: "created" }
 	/** The slot is taken; by this device, after an upload whose response was lost, or by another one. */
@@ -52,11 +62,8 @@ export type PutBatchResult =
 	 * or leave a gap. The uploader's history is not the remote's from `after` on.
 	 */
 	| { readonly type: "not_head"; readonly head: Seq }
-	/**
-	 * The upload's `epoch` is not the session's current one: another device was given the right to write the session
-	 * since this one was. Who grants it, and when, is the remote's (RFC 0074's single writer); Chord only reports it.
-	 */
-	| { readonly type: "stale_epoch"; readonly epoch: number };
+	/** The remote refused the slot for good (`RefusalReason`). */
+	| { readonly type: "refused"; readonly reason: RefusalReason };
 
 /** A session as the remote's listing describes it. */
 export type SessionSummary = {
@@ -64,6 +71,17 @@ export type SessionSummary = {
 	/** Where its history ends; `LOG_START` for a session with a description and no history. */
 	readonly head: Seq;
 	readonly meta: JsonObject | undefined;
+	/**
+	 * The device whose slot ends the history: the one that continued the session last. Missing with no history, or
+	 * where the remote does not know it.
+	 */
+	readonly headDevice?: string;
+	/**
+	 * When that slot was created, in milliseconds since the epoch: when the session was last uploaded. By the remote's
+	 * clock, or for a directory remote the writing host's. Missing as `headDevice` is, or where the remote kept no time
+	 * for it (a slot from before it did).
+	 */
+	readonly headAt?: number;
 };
 
 /** Sessions changed after a cursor, and the cursor to continue from. */
@@ -88,11 +106,7 @@ export interface SessionSyncStore {
 		device: string,
 		body: SyncBody,
 		context: Context,
-		options?: {
-			readonly archive?: boolean;
-			/** The writer's epoch: a remote that issues epochs refuses a stale one (`stale_epoch`); others ignore it. */
-			readonly epoch?: number;
-		},
+		options?: { readonly archive?: boolean },
 	): Promise<PutBatchResult>;
 	/**
 	 * A batch's body; `undefined` when its slot is folded or absent. The body may hold a file or a connection until it is
@@ -158,7 +172,7 @@ export function remoteHistory(listing: RemoteListing, from?: Seq): RemoteHistory
 	let at: Seq;
 	const batches: BatchInfo[] = [];
 	if (from === undefined || from === LOG_START) {
-		snapshot = listing.snapshots.length === 0 ? undefined : (Math.max(...listing.snapshots) as Seq);
+		snapshot = listing.snapshots.length === 0 ? undefined : Math.max(...listing.snapshots);
 		at = snapshot ?? LOG_START;
 	} else {
 		at = from;
